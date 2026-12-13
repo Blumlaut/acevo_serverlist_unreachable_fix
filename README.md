@@ -1,94 +1,185 @@
-basically what ac evo does when you refresh the server list is roughly this:
+# ac evo server-list ping pacing
 
-- it downloads the server list normally
-- it creates one temporary udp socket
-- it sends a tiny 10-byte udp ping packet to every listed server endpoint
-- the packet starts with `05 00` and contains a shared random token
-- servers that receive it should immediately return `06 00` with the same token
-- ac evo uses those replies to calculate ping and decide whether a server is responsive
+## what the game does now
 
-in my capture, ac evo sent around 860 udp packets to 220 ip addresses in less than 25ms, using only one udp socket. in other words, that is around 36k packets per second.
+the latest ac evo update added **native pacing** for the server-browser UDP pings,
+and it is controlled by google-gflags variables baked into `AssettoCorsaEVO.exe`:
 
-after about 1.3 seconds evo considers the first unanswered requests failed, then it marks the remaining servers unresponsive after about 5 seconds.
+| flag | default | meaning |
+| --- | --- | --- |
+| `lobby_ping_batch_size` | `25` | pings sent before a delay |
+| `lobby_ping_batch_delay_ms` | `10` | delay after each batch, in ms |
+| `lobby_ping_group_target_ips` | `true` | collapse servers that share an IP |
+| `lobby_ping_batch_artificial_paket_payload` | `0` | extra zero bytes appended to the ping |
 
-i captured the traffic on both my server and my client and confirmed that the ping evo sent did not make it to the server before evo gave up. the same server responded normally to an identical udp query sent outside of the full server-list burst.
+the ping itself is unchanged: a `10`-byte UDP datagram that starts with `05 00`
+followed by an 8-byte shared token, plus any configured padding.
 
-so the issue seems to be the server browser's unpaced udp fan-out. depending on the router, isp, carrier nat, routing path, or udp flood/rate-limit behavior, some of those packets can be dropped before reaching the server.
+the send loop is, in effect:
 
-this is a small experimental workaround for that behavior.
+```text
+send batch_size pings
+wait batch_delay_ms
+repeat
+```
 
-## what this does
+with the defaults that is `25 / 10 ms` = **2500 pings/second**. the code reads
+both variables directly from memory on every batch, so they can be changed while
+the game is running.
 
-this tool injects a dll into the running `assettocorsaevo.exe` process. it hooks `ws2_32!sendto` and only handles the ac evo server-browser query packet:
+## why the old version "stopped working"
 
-- outbound udp only
-- exactly 10 bytes long
-- starts with `05 00`
+the old tool hooked `ws2_32!sendto` and re-paced the old unpaced fan-out
+(~36 000 packets/second) at `25 datagrams / 10 ms`.
 
-matching packets are copied into a queue and sent in batches of 25 every 10ms. an 860 packet browser refresh takes roughly 350ms instead of about 25ms, which still fits inside evo's initial timeout window.
+after the update the game already sends `25 / 10 ms`. so the old shim:
 
-it leaves normal udp traffic, tcp, steam traffic, https traffic, incoming packets, game files, server files, firewall rules, and router settings alone.
+- still installs, still logs, still matches the `05 00` packet;
+- receives packets that are **already spaced out**, and forwards them immediately;
+- therefore **cannot make the rate any slower than the game's own 2500/s**.
 
-close the game completely to remove the shim.
+in other words the shim was absorbed by the game. it looks like it "does nothing"
+because it now genuinely does nothing useful. if 2500 pings/second is still too
+fast for your router or ISP, the old shim had no way to help.
 
-## compile
+## what this version does
 
-### requirements
+instead of hooking sockets, it writes the game's own pacing variables, so you get
+an exact, game-native pings/second rate:
 
-- windows x64
-- visual studio 2022 build tools or visual studio community
-- the `desktop development with c++` workload
+- locates the gflags variables by scanning the exe's registration stubs
+  (no hardcoded addresses, so it survives normal game updates);
+- writes `lobby_ping_batch_size` and `lobby_ping_batch_delay_ms`;
+- optionally writes `lobby_ping_batch_artificial_paket_payload` and
+  `lobby_ping_group_target_ips`;
+- falls back to the original `sendto` IAT shim on builds that do not have the
+  native flags (older versions).
 
-### build steps
+rate is simply:
+
+```text
+pings/second = batch_size * 1000 / batch_delay_ms
+```
+
+## configuration
+
+on the first inject the dll creates `udp_pacer.ini` next to itself with sane
+defaults (or drops `acevo-udp-pacer.ini` in `%TEMP%` if its own folder is
+read-only):
+
+```ini
+# 2500 = game default, 1500 = mild, 1000 = default here, 500 = aggressive
+rate=1000
+
+mode=auto
+```
+
+edit the file and **save while the game is running** — the dll watches it and
+applies the new rate within about a second. no restart, no re-inject.
+
+| key | meaning |
+| --- | --- |
+| `rate` | target pings/second (takes precedence over `batch_delay_ms`) |
+| `batch_size` | pings per batch, default `25` |
+| `batch_delay_ms` | delay after each batch |
+| `mode` | `auto` (native flags if present, else hook), `native`, or `hook` |
+| `artificial_payload` | extra zero bytes per ping, `0` = plain 10-byte packet |
+| `group_target_ips` | collapse servers sharing an IP, `1`/`0` |
+
+`rate` = `batch_size * 1000 / batch_delay_ms`. examples:
+
+| pings/second | batch_size | batch_delay_ms |
+| --- | --- | --- |
+| 2500 (game default) | 25 | 10 |
+| 1500 | 25 | 17 |
+| 1000 (tool default) | 25 | 25 |
+| 500 | 25 | 50 |
+| 250 | 25 | 100 |
+
+## build
+
+requirements: windows x64, visual studio 2022 build tools or community with the
+`desktop development with c++` workload.
 
 1. extract this folder somewhere writable.
 2. double-click `build.bat`.
 3. wait for `build succeeded`.
 
-it creates these files:
+it creates:
 
 ```text
 udp_pacer.dll
 injector.exe
 ```
 
-the archive also includes prebuilt x64 versions of both files for people who only want to test it.
-
 ## how to use it
 
-1. start ac evo normally and wait until you reach the main menu.
-2. double-click `inject.bat`.
+1. start ac evo normally (through steam) and wait until you reach the main menu.
+2. double-click `inject.bat` (this also creates `udp_pacer.ini` with a default
+   rate of 1000 pings/second).
 3. open the multiplayer server browser.
 4. click refresh.
-5. close and restart ac evo whenever you want to disable the shim.
+5. optional: edit `udp_pacer.ini` and save; the new rate is applied within about
+   a second, without restarting the game.
 
-run `inject.bat` at the same privilege level as the game. if the game was started as administrator, run `inject.bat` as administrator too.
-
-inject the dll once per game launch. restart the game before trying again if you are unsure whether it is already injected.
+run `inject.bat` at the same privilege level as the game. inject once per game
+launch; restart the game to undo it.
 
 ## checking that it worked
 
-the dll writes a small log here:
+the dll writes a log here:
 
 ```text
 %temp%\acevo-udp-pacer.log
 ```
 
-a successful injection writes:
+a successful run looks like:
 
 ```text
-iat hook installed for ws2_32!sendto
+created default config: C:\...\udp_pacer.ini
+using config: C:\...\udp_pacer.ini
+found lobby_ping_batch_size @ 0x... (now 25)
+found lobby_ping_batch_delay_ms @ 0x... (now 10)
+found lobby_ping_batch_artificial_paket_payload @ 0x... (now 0)
+found lobby_ping_group_target_ips @ 0x... (now 1)
+native pacing set: 25 pings / 25 ms (~1000 pings/s)
+edit udp_pacer.ini and save to change the rate; no restart needed
+
+... after you edit the file ...
+config reloaded: 25 pings / 50 ms (~500 pings/s)
 ```
 
-the first server-list refresh writes:
+if the flags are missing (older build), the log says so and the dll falls back to:
 
 ```text
-worker started; pacing 25 query datagrams / 10 ms
+IAT hook installed for WS2_32!sendto
+worker started; pacing 25 query datagrams / 25 ms
 ```
+
+## notes on the timeout
+
+the first pass has to finish inside the game's initial timeout, which is about
+**1.2 s**. with `N` servers you want:
+
+```text
+N / pings_per_second < 1.2
+```
+
+for a 900-server list that is about 750 pings/second minimum. the game re-pings
+unresponsive servers afterwards, so a slower first pass still fills the list,
+just later. if a rate is too slow for a very large list, raise it a little.
 
 ## notes
 
 - this is an experimental workaround, not an official kunos fix.
 - it cannot make a genuinely offline server reply.
-- game updates can change the executable and require a rebuild or source update.
-- future anti-cheat or integrity systems may reject injected dlls. check before using it with future builds.
+- it writes the game's own config variables; it does not patch code.
+- game updates can change the flag names or the packet; re-check the log.
+- future anti-cheat or integrity systems may reject injected dlls. check before
+  using it with future builds.
+
+## diagnostics (maintainers)
+
+`diag/diag_send.c` builds a small logging dll that hooks every outbound UDP path
+(`sendto`, `send`, `WSASend`) and records length / destination / first bytes. it
+is only needed when investigating what a new game build actually emits.

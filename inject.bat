@@ -26,4 +26,8 @@ if errorlevel 1 (
 )
 echo.
 echo Done. Open the server browser and use Refresh.
-echo To remove the shim, close the game completely and start it again.
+echo.
+echo A config with sane defaults is created next to udp_pacer.dll on first inject.
+echo Edit udp_pacer.ini and save to change the rate; it re-applies automatically.
+echo Log: %TEMP%\acevo-udp-pacer.log
+echo To remove the tool, close the game completely and start it again.

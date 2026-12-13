@@ -1,0 +1,7 @@
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+udp_pacer.ini
+acevo-udp-pacer.ini

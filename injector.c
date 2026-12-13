@@ -5,7 +5,7 @@
 #include <wchar.h>
 int wmain(int argc,wchar_t **argv) {
     if(argc!=3) { fwprintf(stderr,L"Usage: %s <pid> <absolute-dll-path>\n",argv[0]); return 2; }
-    DWORD pid=wcstoul(argv[1],NULL,10), n; wchar_t full[MAX_PATH];
+    DWORD pid=wcstoul(argv[1],NULL,10); wchar_t full[MAX_PATH];
     if(!GetFullPathNameW(argv[2],MAX_PATH,full,NULL)) { fputs("Invalid DLL path\n",stderr);return 3; }
     HANDLE p=OpenProcess(PROCESS_CREATE_THREAD|PROCESS_QUERY_INFORMATION|PROCESS_VM_OPERATION|PROCESS_VM_WRITE|PROCESS_VM_READ,FALSE,pid);
     if(!p) { fprintf(stderr,"OpenProcess: %lu\n",GetLastError());return 4; }
