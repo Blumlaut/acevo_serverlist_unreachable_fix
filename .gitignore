@@ -5,3 +5,4 @@
 *.lib
 udp_pacer.ini
 acevo-udp-pacer.ini
+build.log
